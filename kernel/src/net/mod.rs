@@ -153,7 +153,9 @@ impl Socket {
             // whole messages
             let (target, from) = self.target(to)?;
             let need = total;
-            if need > target.inner.lock().rcvbuf.max(self.inner.lock().sndbuf) { return Err(EMSGSIZE) }
+            let rcvbuf = target.inner.lock().rcvbuf;
+            let sndbuf = self.inner.lock().sndbuf;
+            if need > rcvbuf.max(sndbuf) { return Err(EMSGSIZE) }
             let mut data = alloc::vec![0u8; total];
             src.get(0, &mut data)?;
             let deadline = if timeo != 0 { Some(crate::time::now() + timeo) } else { None };
@@ -646,7 +648,9 @@ fn accept(fd: i32, addr: u64, lenp: u64, flags: u32) -> KResult<i64> {
         if nb { return Some(Err(EAGAIN)) }
         None
     })??;
-    let peer_addr = srv.inner.lock().peer.upgrade().map(|p| p.inner.lock().addr.clone()).unwrap_or_default();
+    // Drop srv.inner before locking or dropping peer Arc<Socket> (Socket::drop re-locks peer.inner).
+    let peer = srv.inner.lock().peer.upgrade();
+    let peer_addr = peer.map(|p| p.inner.lock().addr.clone()).unwrap_or_default();
     let fd = install(srv, flags)?;
     put_addr(addr, lenp, if peer_addr.is_empty() { &UNNAMED } else { &peer_addr })?;
     Ok(fd as i64)
