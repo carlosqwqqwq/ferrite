@@ -1414,6 +1414,13 @@ pub fn probe_device(dev: &UsbDeviceInfo) {
             deadline,
             alloc::boxed::Box::new(move || {
                 crate::task::kthread::enqueue(move || {
+                    let still_yeti = ACTIVE_STREAMS.lock().iter().any(|s| {
+                        s.cfg.slot == slot
+                            && s.cfg.vid == 0x046d
+                            && s.cfg.pid == 0x0ab7
+                            && !s.disconnected.load(Ordering::Acquire)
+                    });
+                    if !still_yeti { return; }
                     crate::println!(
                         "usb-audio: issuing Blue Yeti (046d:0ab7) MCU soft-reset on slot {} for clean capture",
                         slot

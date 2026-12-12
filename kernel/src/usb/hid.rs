@@ -345,3 +345,8 @@ pub fn attach(
     HIDS.lock().push(HidInst { slot, dci, dev, kind });
     xhci.start_intr_in(slot, dci, xfer_len, on_hid_report);
 }
+
+/// Remove any HID instances associated with a hot-unplugged USB slot.
+pub fn disconnect(slot: u8) {
+    HIDS.lock().retain(|h| h.slot != slot);
+}
