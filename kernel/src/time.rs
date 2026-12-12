@@ -46,17 +46,45 @@ fn calibrate() -> u64 {
     }
 }
 
+static CMOS_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
 fn cmos(reg: u8) -> u8 { unsafe { cpu::outb(0x70, reg); cpu::inb(0x71) } }
-fn read_rtc() -> u64 {
+fn cmos_write(reg: u8, val: u8) { unsafe { cpu::outb(0x70, reg); cpu::outb(0x71, val); } }
+
+fn read_rtc_raw() -> (u8, u8, u8, u8, u8, u8, u8) {
     while cmos(0x0a) & 0x80 != 0 {}
+    let s = cmos(0);
+    let m = cmos(2);
+    let h = cmos(4);
+    let d = cmos(7);
+    let mo = cmos(8);
+    let y = cmos(9);
     let b = cmos(0x0b);
+    (s, m, h, d, mo, y, b)
+}
+
+fn read_rtc() -> u64 {
+    let _g = CMOS_LOCK.lock();
+    let mut prev = read_rtc_raw();
+    for _ in 0..8 {
+        let cur = read_rtc_raw();
+        if cur == prev { break }
+        prev = cur;
+    }
+    let (rs, rm, rh, rd, rmo, ry, b) = prev;
     let bcd = |v: u8| if b & 4 == 0 { (v & 0xf) + (v >> 4) * 10 } else { v };
-    let s = bcd(cmos(0)) as u64;
-    let m = bcd(cmos(2)) as u64;
-    let h = bcd(cmos(4) & 0x7f) as u64;
-    let d = bcd(cmos(7)) as u64;
-    let mo = bcd(cmos(8)) as u64;
-    let y = bcd(cmos(9)) as u64 + 2000;
+    let s = bcd(rs) as u64;
+    let m = bcd(rm) as u64;
+    let mut h = bcd(rh & 0x7f) as u64;
+    // Handle 12-hour RTC mode (bit 1 of reg 0x0b == 0 -> bit 7 of hour is PM)
+    if (b & 2) == 0 {
+        let pm = (rh & 0x80) != 0;
+        if pm && h < 12 { h += 12; }
+        else if !pm && h == 12 { h = 0; }
+    }
+    let d = (bcd(rd) as u64).clamp(1, 31);
+    let mo = (bcd(rmo) as u64).clamp(1, 12);
+    let y = bcd(ry) as u64 + 2000;
     // days from civil (Howard Hinnant)
     let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
     let era = y2 / 400;
@@ -65,6 +93,50 @@ fn read_rtc() -> u64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     days * 86400 + h * 3600 + m * 60 + s
+}
+
+/// Write UTC Unix timestamp back to the PC CMOS RTC so NTP/clock updates persist across reboots.
+fn write_rtc(unix_sec: u64) {
+    let _g = CMOS_LOCK.lock();
+    let days = (unix_sec / 86400) as i64;
+    let rem = unix_sec % 86400;
+    let h = (rem / 3600) as u8;
+    let m = ((rem % 3600) / 60) as u8;
+    let s = (rem % 60) as u8;
+
+    // civil from days (Howard Hinnant)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    if mo <= 2 { y += 1; }
+    if y < 2000 || y > 2099 { return }
+    let yr = (y - 2000) as u8;
+
+    let b = cmos(0x0b);
+    let enc = |v: u8| if b & 4 == 0 { ((v / 10) << 4) | (v % 10) } else { v };
+    let h_enc = if (b & 2) == 0 {
+        let pm = h >= 12;
+        let h12 = match h % 12 { 0 => 12, x => x };
+        enc(h12) | if pm { 0x80 } else { 0 }
+    } else {
+        enc(h)
+    };
+
+    // Pause RTC updates (bit 7 of reg 0x0b = SET) while writing all fields atomically
+    cmos_write(0x0b, b | 0x80);
+    cmos_write(0x00, enc(s));
+    cmos_write(0x02, enc(m));
+    cmos_write(0x04, h_enc);
+    cmos_write(0x07, enc(d));
+    cmos_write(0x08, enc(mo));
+    cmos_write(0x09, enc(yr));
+    cmos_write(0x0b, b & !0x80);
 }
 
 pub fn init() {
@@ -90,6 +162,7 @@ pub fn realtime() -> u64 {
 }
 pub fn set_realtime(ns: u64) {
     REALTIME_ADJ.store(ns.wrapping_sub(BOOT_EPOCH_NS.load(Ordering::Relaxed)).wrapping_sub(now()), Ordering::Relaxed);
+    write_rtc(ns / 1_000_000_000);
     crate::vdso::update();
 }
 pub fn tsc0() -> u64 { TSC0.load(Ordering::Relaxed) }
