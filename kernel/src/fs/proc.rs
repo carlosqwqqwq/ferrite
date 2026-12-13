@@ -682,8 +682,12 @@ fn pid_stat(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let (vp, rss_pages) = t.as_ref().map(|th| th.mm().mem_stats()).unwrap_or((0, 0));
     let vsize_bytes = vp * 4096;
     let last_cpu = t.as_ref().map(|th| th.last_cpu.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
-    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 {} 0 {} 0 {} {} {} {} 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        vpid, comm, st, ppid, pgid, sid, minflt, majflt, utime, stime, cutime, cstime, nthreads, start, vsize_bytes, rss_pages, last_cpu).into_bytes())
+    let nice = p.nice.load(core::sync::atomic::Ordering::Relaxed);
+    let rt_prio = t.as_ref().map(|th| th.rt_prio.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    let policy = t.as_ref().map(|th| th.sched_policy.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    let priority: i32 = if rt_prio > 0 { -(rt_prio as i32) - 1 } else { 20 + nice };
+    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 {} 0 {} 0 {} {} {} {} {} {} {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} {} {} 0 0 0 0 0 0 0 0 0 0 0\n",
+        vpid, comm, st, ppid, pgid, sid, minflt, majflt, utime, stime, cutime, cstime, priority, nice, nthreads, start, vsize_bytes, rss_pages, last_cpu, rt_prio, policy).into_bytes())
 }
 
 fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {

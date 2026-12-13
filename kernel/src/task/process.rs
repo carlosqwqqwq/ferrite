@@ -413,7 +413,9 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
             p.set_euid(child_user_ns.from_kuid(child_creds.euid));
             p.set_cap_eff(child_creds.cap_effective);
             p.set_fsize_limit(rl[1].0);
-            p.nice.store(cur.proc.nice.load(Ordering::Relaxed), Ordering::Relaxed);
+            let cur_nice = cur.proc.nice.load(Ordering::Relaxed);
+            let child_nice = if cur.reset_on_fork.load(Ordering::Relaxed) { cur_nice.max(0) } else { cur_nice };
+            p.nice.store(child_nice, Ordering::Relaxed);
         }
         *p.sigactions.lock() = *cur.proc.sigactions.lock();
         if let Some(par) = parent.upgrade() { par.inner.lock().children.push(p.clone()); }
@@ -421,6 +423,14 @@ pub fn clone(f: &mut TrapFrame, a: CloneArgs) -> KResult<i32> {
     };
     let t = Task::new_uninit_fpu_ns(tid, vtid, ns_chain, proc.clone(), mm, files, fs, child_ns);
     t.cpu_affinity.store(cur.cpu_affinity.load(Ordering::Relaxed), Ordering::Relaxed);
+    if fl & CLONE_THREAD != 0 {
+        t.sched_policy.store(cur.sched_policy.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.rt_prio.store(cur.rt_prio.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.reset_on_fork.store(cur.reset_on_fork.load(Ordering::Relaxed), Ordering::Relaxed);
+    } else if !cur.reset_on_fork.load(Ordering::Relaxed) {
+        t.sched_policy.store(cur.sched_policy.load(Ordering::Relaxed), Ordering::Relaxed);
+        t.rt_prio.store(cur.rt_prio.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     if fl & CLONE_FS != 0 { t.fs_shared.store(true, Ordering::Release); }
     {

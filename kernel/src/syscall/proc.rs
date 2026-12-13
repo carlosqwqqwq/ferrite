@@ -749,7 +749,16 @@ pub fn sys_setpriority(which: i32, who: i32, prio: i32) -> R {
     if which < 0 || which > 2 { return Err(EINVAL) }
     let p = if who == 0 { current().proc.clone() } else { process::find_proc(who).ok_or(ESRCH)? };
     let clamped = prio.clamp(-20, 19);
-    if clamped < p.nice.load(Ordering::Relaxed) && current().proc.euid() != 0 { return Err(EACCES) }
+    let cur_nice = p.nice.load(Ordering::Relaxed);
+    if clamped < cur_nice {
+        let cur_proc = &current().proc;
+        let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+        let rlim_nice = cur_proc.inner.lock().rlimits[13].0;
+        let needed = (20 - clamped) as u64;
+        if !priv_ok && needed > rlim_nice {
+            return Err(EACCES);
+        }
+    }
     p.nice.store(clamped, Ordering::Relaxed);
     Ok(0)
 }
@@ -774,13 +783,90 @@ pub fn sys_times(buf: u64) -> R {
 }
 
 pub fn sys_sched_misc(nr: u64, a: [u64; 6]) -> R {
+    use task::sched::{SCHED_OTHER, SCHED_FIFO, SCHED_RR, SCHED_BATCH, SCHED_IDLE, SCHED_RESET_ON_FORK};
     match nr {
-        142 | 144 => Ok(0),                          // sched_setparam / setscheduler
-        143 => { uaccess::write(a[1], &0i32)?; Ok(0) } // getparam
-        145 => Ok(0),                                // getscheduler: SCHED_OTHER
-        146 => Ok(if a[0] == 1 || a[0] == 2 { 99 } else { 0 }),
-        147 => Ok(if a[0] == 1 || a[0] == 2 { 1 } else { 0 }),
-        148 => { uaccess::write(a[1], &[0i64, 4_000_000])?; Ok(0) }
+        142 => {
+            // sched_setparam(pid, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[1] == 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let prio: i32 = uaccess::read(a[1])?;
+            let pol = target.sched_policy.load(Ordering::Relaxed);
+            let is_rt = pol == SCHED_FIFO || pol == SCHED_RR;
+            if is_rt {
+                if prio < 1 || prio > 99 { return Err(EINVAL) }
+                let cur_proc = &current().proc;
+                let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+                let rlim_rt = cur_proc.inner.lock().rlimits[14].0;
+                if !priv_ok && (prio as u64) > rlim_rt { return Err(EPERM) }
+                target.rt_prio.store(prio as u8, Ordering::Release);
+            } else {
+                if prio != 0 { return Err(EINVAL) }
+                target.rt_prio.store(0, Ordering::Release);
+            }
+            Ok(0)
+        }
+        144 => {
+            // sched_setscheduler(pid, policy, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[2] == 0 { return Err(EINVAL) }
+            let raw_pol = a[1] as u32;
+            let reset = (raw_pol & SCHED_RESET_ON_FORK) != 0;
+            let pol_u32 = raw_pol & !SCHED_RESET_ON_FORK;
+            if !matches!(pol_u32, 0 | 1 | 2 | 3 | 5) { return Err(EINVAL) }
+            let pol = pol_u32 as u8;
+            let prio: i32 = uaccess::read(a[2])?;
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let is_rt = pol == SCHED_FIFO || pol == SCHED_RR;
+            if is_rt {
+                if prio < 1 || prio > 99 { return Err(EINVAL) }
+                let cur_proc = &current().proc;
+                let priv_ok = cur_proc.euid() == 0 || (cur_proc.cap_eff() & crate::ns::cap_bit(crate::ns::CAP_SYS_NICE)) != 0;
+                let rlim_rt = cur_proc.inner.lock().rlimits[14].0;
+                if !priv_ok && (prio as u64) > rlim_rt { return Err(EPERM) }
+            } else if prio != 0 {
+                return Err(EINVAL);
+            }
+            target.sched_policy.store(pol, Ordering::Release);
+            target.rt_prio.store(if is_rt { prio as u8 } else { 0 }, Ordering::Release);
+            target.reset_on_fork.store(reset, Ordering::Release);
+            if is_rt {
+                target.rt_period_start.store(0, Ordering::Relaxed);
+                target.rt_runtime_ns.store(0, Ordering::Relaxed);
+            }
+            Ok(0)
+        }
+        143 => {
+            // sched_getparam(pid, param)
+            let pid = a[0] as i32;
+            if pid < 0 || a[1] == 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let prio = target.rt_prio.load(Ordering::Acquire) as i32;
+            uaccess::write(a[1], &prio)?;
+            Ok(0)
+        }
+        145 => {
+            // sched_getscheduler(pid)
+            let pid = a[0] as i32;
+            if pid < 0 { return Err(EINVAL) }
+            let target = if pid == 0 { current_arc() } else { task::find_task(pid).ok_or(ESRCH)? };
+            let mut pol = target.sched_policy.load(Ordering::Acquire) as u32;
+            if target.reset_on_fork.load(Ordering::Acquire) {
+                pol |= SCHED_RESET_ON_FORK;
+            }
+            Ok(pol as i64)
+        }
+        146 => match a[0] as u8 {
+            SCHED_FIFO | SCHED_RR => Ok(99),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
+            _ => Err(EINVAL),
+        },
+        147 => match a[0] as u8 {
+            SCHED_FIFO | SCHED_RR => Ok(1),
+            SCHED_OTHER | SCHED_BATCH | SCHED_IDLE => Ok(0),
+            _ => Err(EINVAL),
+        },
+        148 => { uaccess::write(a[1], &[0i64, task::sched::SLICE_NS as i64])?; Ok(0) }
         _ => Err(ENOSYS),
     }
 }

@@ -310,6 +310,15 @@ pub struct Task {
     /// Normalized lag (`rq.min_vruntime - vruntime`, clamped to `[-SLICE_NS, SLICE_NS]`)
     /// saved on sleep/preemption so cross-CPU migrations and wakeups rebase cleanly.
     pub vlag: core::sync::atomic::AtomicI64,
+    /// Scheduling policy (`SCHED_OTHER=0`, `SCHED_FIFO=1`, `SCHED_RR=2`, `SCHED_BATCH=3`, `SCHED_IDLE=5`).
+    pub sched_policy: AtomicU8,
+    /// Real-time static priority (`1..=99` for `SCHED_FIFO`/`SCHED_RR`, `0` otherwise).
+    pub rt_prio: AtomicU8,
+    /// Linux `SCHED_RESET_ON_FORK`: reset RT policy & negative nice in `fork()` children.
+    pub reset_on_fork: AtomicBool,
+    /// RT safety bandwidth throttle window start (ns) and runtime consumed in current 100 ms window.
+    pub rt_period_start: AtomicU64,
+    pub rt_runtime_ns: AtomicU64,
 }
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -379,6 +388,11 @@ impl Task {
             last_sched_in: AtomicU64::new(now),
             vruntime: AtomicU64::new(sched::min_vruntime()),
             vlag: core::sync::atomic::AtomicI64::new(0),
+            sched_policy: AtomicU8::new(sched::SCHED_OTHER),
+            rt_prio: AtomicU8::new(0),
+            reset_on_fork: AtomicBool::new(false),
+            rt_period_start: AtomicU64::new(0),
+            rt_runtime_ns: AtomicU64::new(0),
         });
         if tid != 0 {
             TASKS.lock().insert(tid, Arc::downgrade(&t));
@@ -530,6 +544,26 @@ impl Task {
         }
         let sys = crate::time::tsc_to_ns(st_ticks).min(total);
         (total.saturating_sub(sys), sys)
+    }
+
+    /// Effective active RT priority (`1..=99`), or `0` if non-RT or temporarily
+    /// throttled by the 95% / 100 ms RT safety bandwidth guard.
+    #[inline]
+    pub fn active_rt_prio(&self, now_ns: u64) -> u8 {
+        let p = self.rt_prio.load(Ordering::Relaxed);
+        if p == 0 { return 0 }
+        let start = self.rt_period_start.load(Ordering::Relaxed);
+        if start != 0 && now_ns.saturating_sub(start) < sched::RT_PERIOD_NS
+            && self.rt_runtime_ns.load(Ordering::Relaxed) >= sched::RT_RUNTIME_LIMIT_NS
+        {
+            return 0;
+        }
+        p
+    }
+
+    #[inline]
+    pub fn is_idle_policy(&self) -> bool {
+        self.sched_policy.load(Ordering::Relaxed) == sched::SCHED_IDLE
     }
 
     /// Prepare the kernel stack so the first switch lands in `task_entry`,
