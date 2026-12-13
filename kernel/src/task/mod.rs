@@ -295,8 +295,21 @@ pub struct Task {
     pub start_time: u64,
     pub utime_ns: AtomicU64,
     pub stime_ns: AtomicU64,
+    /// Accumulated kernel-mode TSC ticks (owner-only updates, zero atomic lock prefix).
+    pub stime_tsc: AtomicU64,
+    /// TSC at kernel entry (`0` when in user mode or scheduled out).
+    pub kenter_tsc: AtomicU64,
+    /// True while executing inside a syscall or user page fault (resumes `kenter_tsc` after switch).
+    pub in_kernel: AtomicBool,
+    pub minflt: AtomicU64,
+    pub majflt: AtomicU64,
+    pub nvcsw: AtomicU64,
+    pub nivcsw: AtomicU64,
     pub last_sched_in: AtomicU64,
     pub vruntime: AtomicU64,
+    /// Normalized lag (`rq.min_vruntime - vruntime`, clamped to `[-SLICE_NS, SLICE_NS]`)
+    /// saved on sleep/preemption so cross-CPU migrations and wakeups rebase cleanly.
+    pub vlag: core::sync::atomic::AtomicI64,
 }
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -356,8 +369,16 @@ impl Task {
             vfork_done: SpinLock::new(None), comm: SpinLock::new([0; 16]),
             exit_code: AtomicI32::new(0), start_time: now, utime_ns: AtomicU64::new(0),
             stime_ns: AtomicU64::new(0),
+            stime_tsc: AtomicU64::new(0),
+            kenter_tsc: AtomicU64::new(0),
+            in_kernel: AtomicBool::new(false),
+            minflt: AtomicU64::new(0),
+            majflt: AtomicU64::new(0),
+            nvcsw: AtomicU64::new(0),
+            nivcsw: AtomicU64::new(0),
             last_sched_in: AtomicU64::new(now),
             vruntime: AtomicU64::new(sched::min_vruntime()),
+            vlag: core::sync::atomic::AtomicI64::new(0),
         });
         if tid != 0 {
             TASKS.lock().insert(tid, Arc::downgrade(&t));
@@ -472,6 +493,43 @@ impl Task {
         } else {
             base
         }
+    }
+
+    /// Start kernel-mode TSC stopwatch on syscall or user page-fault entry.
+    /// Owner-only writes (Relaxed load/store -> plain `mov`, zero `lock` prefix).
+    #[inline(always)]
+    pub fn enter_kernel_acct(&self) {
+        if self.kenter_tsc.load(Ordering::Relaxed) == 0 {
+            self.in_kernel.store(true, Ordering::Relaxed);
+            self.kenter_tsc.store(crate::arch::cpu::rdtsc().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Stop kernel-mode TSC stopwatch on return to user mode.
+    #[inline(always)]
+    pub fn exit_kernel_acct(&self) {
+        let t0 = self.kenter_tsc.load(Ordering::Relaxed);
+        if t0 != 0 {
+            let dt = crate::arch::cpu::rdtsc().saturating_sub(t0);
+            let prev = self.stime_tsc.load(Ordering::Relaxed);
+            self.stime_tsc.store(prev.wrapping_add(dt), Ordering::Relaxed);
+            self.kenter_tsc.store(0, Ordering::Relaxed);
+            self.in_kernel.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Return `(user_ns, sys_ns)` split for this thread (sum equals `cpu_time_ns()`).
+    pub fn split_times_ns(&self) -> (u64, u64) {
+        let total = self.cpu_time_ns();
+        let mut st_ticks = self.stime_tsc.load(Ordering::Relaxed);
+        if self.state() == State::Running {
+            let kt0 = self.kenter_tsc.load(Ordering::Relaxed);
+            if kt0 != 0 {
+                st_ticks = st_ticks.wrapping_add(crate::arch::cpu::rdtsc().saturating_sub(kt0));
+            }
+        }
+        let sys = crate::time::tsc_to_ns(st_ticks).min(total);
+        (total.saturating_sub(sys), sys)
     }
 
     /// Prepare the kernel stack so the first switch lands in `task_entry`,
@@ -649,11 +707,13 @@ pub fn exit_to_user_fast(f: &mut TrapFrame, irqs_enabled: bool, may_restart: boo
     if crate::inet::pending() || sched::need_resched() || current().user_flags.any() || may_restart {
         exit_to_user_slow(f);
     }
+    current().exit_kernel_acct();
 }
 
 /// Work done on every return to user mode: preemption and signal delivery.
 pub fn exit_to_user(f: &mut TrapFrame) {
     exit_to_user_slow(f);
+    current().exit_kernel_acct();
 }
 
 #[cold]

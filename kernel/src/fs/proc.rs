@@ -613,26 +613,44 @@ fn pid_stat(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let ppid = p.inner.lock().parent.upgrade().map(|par| par.pid_in_ns(pid_ns)).unwrap_or(0);
     let (pgid, sid) = (p.pgid_in_ns(pid_ns), p.sid_in_ns(pid_ns));
     let start = t.as_ref().map(|t| t.start_time / 10_000_000).unwrap_or(0);
-    let (utime, stime, nthreads) = {
+    let (utime, stime, cutime, cstime, minflt, majflt, nthreads) = {
         let pi = p.inner.lock();
         let nt = pi.threads.len().max(1);
-        let (mut ut, mut st) = (0u64, 0u64);
+        let (mut ut, mut st, mut minf, mut majf) = (0u64, 0u64, 0u64, 0u64);
         if pid == p.pid {
+            ut = pi.self_rusage.utime_ns;
+            st = pi.self_rusage.stime_ns;
+            minf = pi.self_rusage.minflt;
+            majf = pi.self_rusage.majflt;
             for th in &pi.threads {
-                ut += th.utime_ns.load(core::sync::atomic::Ordering::Relaxed);
-                st += th.stime_ns.load(core::sync::atomic::Ordering::Relaxed);
+                let (u, s) = th.split_times_ns();
+                ut = ut.saturating_add(u);
+                st = st.saturating_add(s);
+                minf = minf.saturating_add(th.minflt.load(core::sync::atomic::Ordering::Relaxed));
+                majf = majf.saturating_add(th.majflt.load(core::sync::atomic::Ordering::Relaxed));
             }
         } else if let Some(ref th) = t {
-            ut = th.utime_ns.load(core::sync::atomic::Ordering::Relaxed);
-            st = th.stime_ns.load(core::sync::atomic::Ordering::Relaxed);
+            let (u, s) = th.split_times_ns();
+            ut = u;
+            st = s;
+            minf = th.minflt.load(core::sync::atomic::Ordering::Relaxed);
+            majf = th.majflt.load(core::sync::atomic::Ordering::Relaxed);
         }
-        (ut / 10_000_000, st / 10_000_000, nt)
+        (
+            ut / 10_000_000,
+            st / 10_000_000,
+            pi.child_rusage.utime_ns / 10_000_000,
+            pi.child_rusage.stime_ns / 10_000_000,
+            minf,
+            majf,
+            nt,
+        )
     };
     let (vp, rss_pages) = t.as_ref().map(|th| th.mm().mem_stats()).unwrap_or((0, 0));
     let vsize_bytes = vp * 4096;
     let last_cpu = t.as_ref().map(|th| th.last_cpu.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
-    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 0 0 0 0 {} {} 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        vpid, comm, st, ppid, pgid, sid, utime, stime, nthreads, start, vsize_bytes, rss_pages, last_cpu).into_bytes())
+    Ok(format!("{} ({}) {} {} {} {} 0 -1 4194560 {} 0 {} 0 {} {} {} {} 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        vpid, comm, st, ppid, pgid, sid, minflt, majflt, utime, stime, cutime, cstime, nthreads, start, vsize_bytes, rss_pages, last_cpu).into_bytes())
 }
 
 fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
@@ -680,10 +698,19 @@ fn pid_status(pid: i32, pid_ns: &Arc<crate::ns::PidNs>) -> KResult<Vec<u8>> {
     let start_lvl = (pid_ns.level as usize).min(chain.len().saturating_sub(1));
     let nspid_str: Vec<String> = chain[start_lvl..].iter().map(|x| format!("{}", x)).collect();
     let nspid_line = nspid_str.join("\t");
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+    let (nvcsw, nivcsw) = if let Some(ref th) = t {
+        (
+            th.nvcsw.load(core::sync::atomic::Ordering::Relaxed),
+            th.nivcsw.load(core::sync::atomic::Ordering::Relaxed),
+        )
+    } else {
+        let pi = p.inner.lock();
+        (pi.self_rusage.nvcsw, pi.self_rusage.nivcsw)
+    };
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nCpus_allowed:\t{:x}\nCpus_allowed_list:\t{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
         comm, st, vtgid, vpid, vppid, tracer_pid, u, eu, su, eu, g, eg, sg, eg, groups_str, nspid_line, nspid_line, vsize_kb, rss_kb, nthreads, pend,
         p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt,
-        c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc, cpu_mask, cpu_list).into_bytes())
+        c.cap_inheritable, c.cap_permitted, c.cap_effective, c.cap_bounding, nnp, secc, cpu_mask, cpu_list, nvcsw, nivcsw).into_bytes())
 }
 
 fn maps(pid: i32) -> KResult<Vec<u8>> {

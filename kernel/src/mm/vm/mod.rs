@@ -1541,9 +1541,17 @@ pub fn page_fault(f: &mut TrapFrame) {
                 crate::println!("BUG: kernel uaccess #PF with IRQs disabled! addr={:#x} rip={:#x} rsp={:#x}", addr, f.rip, f.rsp);
             }
         }
+        if user {
+            crate::task::current().enter_kernel_acct();
+        }
         let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };
         cpu::irq_disable();
-        if r.is_ok() { return }
+        if r.is_ok() {
+            if user {
+                crate::task::current().minflt.fetch_add(1, Ordering::Relaxed);
+            }
+            return
+        }
         if let Some(fix) = fixup {
             f.rip = fix;
             return;

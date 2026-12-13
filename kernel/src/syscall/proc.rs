@@ -38,9 +38,15 @@ pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64
 pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
     if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL | WCLONE | 0x2000_0000) != 0 { return Err(EINVAL) }
     let target = if pid == -1 { WaitTarget::Any } else if pid > 0 { WaitTarget::Pid(pid) } else if pid == 0 { WaitTarget::Pgid(current().proc.pgid()) } else { WaitTarget::Pgid(-pid) };
-    let (p, st, _) = process::wait(target, options | WEXITED)?;
+    let (p, st, ru) = process::wait(target, options | WEXITED)?;
     if p > 0 && status != 0 { uaccess::write(status, &st)?; }
-    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    if rusage != 0 {
+        if let Some(ru) = ru {
+            uaccess::write(rusage, &ru.to_linux_rusage())?;
+        } else {
+            uaccess::clear_user(rusage, 144)?;
+        }
+    }
     Ok(p as i64)
 }
 
@@ -59,7 +65,7 @@ pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) ->
         _ => return Err(EINVAL),
     };
     if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 { return Err(EINVAL) }
-    let (p, st, _) = process::wait(target, options)?;
+    let (p, st, ru) = process::wait(target, options)?;
     if info != 0 {
         let mut si = SigInfo::default();
         if p > 0 {
@@ -74,7 +80,13 @@ pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) ->
             uaccess::clear_user(info, 128)?;
         }
     }
-    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    if rusage != 0 {
+        if let Some(ru) = ru {
+            uaccess::write(rusage, &ru.to_linux_rusage())?;
+        } else {
+            uaccess::clear_user(rusage, 144)?;
+        }
+    }
     Ok(0)
 }
 
@@ -686,12 +698,46 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
 
 pub fn sys_getrusage(who: i32, buf: u64) -> R {
     if who != 0 && who != -1 && who != 1 { return Err(EINVAL) }
-    let mut b = [0u64; 18];
-    let t = current().cpu_time_ns().max(1_000);
-    b[0] = t / 1_000_000_000; b[1] = (t / 1000) % 1_000_000;
-    let (_, rss) = current().mm_ref().mem_stats();
-    b[4] = (rss.max(1) * 4) as u64; // ru_maxrss in KiB
-    uaccess::write(buf, &b)?;
+    let cur = current();
+    let ru = match who {
+        0 => {
+            // RUSAGE_SELF: exited threads + all live threads in this process
+            let (_, rss) = cur.mm_ref().mem_stats();
+            let pi = cur.proc.inner.lock();
+            let mut total = pi.self_rusage;
+            for th in &pi.threads {
+                let (ut, st) = th.split_times_ns();
+                total.utime_ns = total.utime_ns.saturating_add(ut);
+                total.stime_ns = total.stime_ns.saturating_add(st);
+                total.minflt = total.minflt.saturating_add(th.minflt.load(Ordering::Relaxed));
+                total.majflt = total.majflt.saturating_add(th.majflt.load(Ordering::Relaxed));
+                total.nvcsw = total.nvcsw.saturating_add(th.nvcsw.load(Ordering::Relaxed));
+                total.nivcsw = total.nivcsw.saturating_add(th.nivcsw.load(Ordering::Relaxed));
+            }
+            total.maxrss_kib = total.maxrss_kib.max((rss.max(1) * 4) as u64);
+            if total.utime_ns == 0 && total.stime_ns == 0 { total.utime_ns = 1_000; }
+            total
+        }
+        -1 => {
+            // RUSAGE_CHILDREN: all waited-for children (recursively)
+            cur.proc.inner.lock().child_rusage
+        }
+        _ => {
+            // RUSAGE_THREAD (who == 1)
+            let (_, rss) = cur.mm_ref().mem_stats();
+            let (ut, st) = cur.split_times_ns();
+            RusageStats {
+                utime_ns: if ut == 0 && st == 0 { 1_000 } else { ut },
+                stime_ns: st,
+                maxrss_kib: (rss.max(1) * 4) as u64,
+                minflt: cur.minflt.load(Ordering::Relaxed),
+                majflt: cur.majflt.load(Ordering::Relaxed),
+                nvcsw: cur.nvcsw.load(Ordering::Relaxed),
+                nivcsw: cur.nivcsw.load(Ordering::Relaxed),
+            }
+        }
+    };
+    uaccess::write(buf, &ru.to_linux_rusage())?;
     Ok(0)
 }
 pub fn sys_getpriority(which: i32, who: i32) -> R {
@@ -709,7 +755,21 @@ pub fn sys_setpriority(which: i32, who: i32, prio: i32) -> R {
 }
 pub fn sys_times(buf: u64) -> R {
     let ticks = crate::time::now() / 10_000_000;
-    if buf != 0 { uaccess::write(buf, &[ticks, 0u64, 0, 0])?; }
+    if buf != 0 {
+        let cur = current();
+        let pi = cur.proc.inner.lock();
+        let mut ut = pi.self_rusage.utime_ns;
+        let mut st = pi.self_rusage.stime_ns;
+        for th in &pi.threads {
+            let (u, s) = th.split_times_ns();
+            ut = ut.saturating_add(u);
+            st = st.saturating_add(s);
+        }
+        let cut = pi.child_rusage.utime_ns;
+        let cst = pi.child_rusage.stime_ns;
+        drop(pi);
+        uaccess::write(buf, &[ut / 10_000_000, st / 10_000_000, cut / 10_000_000, cst / 10_000_000])?;
+    }
     Ok(ticks as i64)
 }
 

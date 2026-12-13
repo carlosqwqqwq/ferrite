@@ -633,13 +633,7 @@ pub fn timer_irq(from_idle: bool, from_user: bool) {
         ACCT_SYS
     };
     pc.acct_state.store(cur_state, Ordering::Relaxed);
-    let dt = charge_acct(pc, now, cur_state);
-    if dt > 0 && cur_state == ACCT_SYS && pc.current != 0 && pc.current != pc.idle {
-        let cur = unsafe { &*(pc.current as *const crate::task::Task) };
-        if cur.tid != 0 {
-            cur.stime_ns.fetch_add(dt, Ordering::Relaxed);
-        }
-    }
+    let _ = charge_acct(pc, now, cur_state);
     if pc.cpu_id == 0 {
         update_loadavg(now);
         crate::vdso::tick(now);

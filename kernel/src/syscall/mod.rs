@@ -28,6 +28,7 @@ fn trace_exit(nr: u64, r: &R) {
 #[cold]
 #[inline(never)]
 fn syscall_handler_traced(f: &mut TrapFrame, sw: u8) {
+    task::current().enter_kernel_acct();
     crate::arch::cpu::irq_enable();
     let kstrace = sw & task::SW_KSTRACE != 0;
     let ptrace_sys = sw & task::SW_PTRACE_SYSCALL != 0;
@@ -87,6 +88,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
     // Fast inline lane for the hottest syscalls so `syscall_handler` needs
     // almost no stack frame or callee-saved spills.
     if nr <= 1 {
+        cur.enter_kernel_acct();
         crate::arch::cpu::irq_enable();
         let r = if nr == 0 {
             fs::sys_read(f.rdi as i32, f.rsi, f.rdx as usize)
@@ -113,6 +115,7 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         task::exit_to_user_fast(f, false, false);
         return;
     }
+    cur.enter_kernel_acct();
     crate::arch::cpu::irq_enable();
     let r = dispatch(f, nr);
     let may_restart = match r {
