@@ -234,37 +234,73 @@ impl NetlinkRoute {
         let mut resp = Vec::new();
         const NLM_F_MULTI: u16 = 2;
         const NLM_F_ACK: u16 = 4;
+        const NLM_F_DUMP: u16 = 0x300;
         const NLMSG_ERROR: u16 = 2;
         const NLMSG_DONE: u16 = 3;
+        let is_dump = (nl_flags & NLM_F_DUMP) != 0;
+        let build_lo = || {
+            let mut lo = Vec::with_capacity(64);
+            lo.extend_from_slice(&[0u8, 0]); // ifi_family, pad
+            lo.extend_from_slice(&772u16.to_ne_bytes()); // ARPHRD_LOOPBACK
+            lo.extend_from_slice(&1i32.to_ne_bytes()); // ifi_index = 1
+            lo.extend_from_slice(&(1u32 | 8 | 0x40 | 0x10000).to_ne_bytes()); // UP|LOOPBACK|RUNNING|LOWER_UP
+            lo.extend_from_slice(&0u32.to_ne_bytes());
+            Self::push_rta(&mut lo, 3, b"lo\0"); // IFLA_IFNAME
+            Self::push_rta(&mut lo, 4, &65536u32.to_ne_bytes()); // IFLA_MTU
+            Self::push_rta(&mut lo, 16, &[6u8]); // IFLA_OPERSTATE = UP
+            Self::push_rta(&mut lo, 1, &[0u8; 6]); // IFLA_ADDRESS
+            lo
+        };
+        let build_eth = |m: [u8; 6]| {
+            let mut eth = Vec::with_capacity(80);
+            eth.extend_from_slice(&[0u8, 0]);
+            eth.extend_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
+            eth.extend_from_slice(&2i32.to_ne_bytes()); // ifi_index = 2
+            eth.extend_from_slice(&(1u32 | 2 | 0x40 | 0x1000 | 0x10000).to_ne_bytes()); // UP|BROADCAST|RUNNING|MULTICAST|LOWER_UP
+            eth.extend_from_slice(&0u32.to_ne_bytes());
+            Self::push_rta(&mut eth, 3, b"eth0\0");
+            Self::push_rta(&mut eth, 4, &1500u32.to_ne_bytes());
+            Self::push_rta(&mut eth, 16, &[6u8]);
+            Self::push_rta(&mut eth, 1, &m);
+            Self::push_rta(&mut eth, 2, &[0xffu8; 6]); // IFLA_BROADCAST
+            eth
+        };
         match nl_type {
             18 => { // RTM_GETLINK -> RTM_NEWLINK (16) for lo (1) and eth0 (2)
-                let mut lo = Vec::with_capacity(64);
-                lo.extend_from_slice(&[0u8, 0]); // ifi_family, pad
-                lo.extend_from_slice(&772u16.to_ne_bytes()); // ARPHRD_LOOPBACK
-                lo.extend_from_slice(&1i32.to_ne_bytes()); // ifi_index = 1
-                lo.extend_from_slice(&(1u32 | 8 | 0x40 | 0x10000).to_ne_bytes()); // UP|LOOPBACK|RUNNING|LOWER_UP
-                lo.extend_from_slice(&0u32.to_ne_bytes());
-                Self::push_rta(&mut lo, 3, b"lo\0"); // IFLA_IFNAME
-                Self::push_rta(&mut lo, 4, &65536u32.to_ne_bytes()); // IFLA_MTU
-                Self::push_rta(&mut lo, 16, &[6u8]); // IFLA_OPERSTATE = UP
-                Self::push_rta(&mut lo, 1, &[0u8; 6]); // IFLA_ADDRESS
-                Self::enqueue_msg(&mut resp, 16, NLM_F_MULTI, nl_seq, pid, &lo);
-
-                if let Some(m) = mac {
-                    let mut eth = Vec::with_capacity(80);
-                    eth.extend_from_slice(&[0u8, 0]);
-                    eth.extend_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
-                    eth.extend_from_slice(&2i32.to_ne_bytes()); // ifi_index = 2
-                    eth.extend_from_slice(&(1u32 | 2 | 0x40 | 0x1000 | 0x10000).to_ne_bytes()); // UP|BROADCAST|RUNNING|MULTICAST|LOWER_UP
-                    eth.extend_from_slice(&0u32.to_ne_bytes());
-                    Self::push_rta(&mut eth, 3, b"eth0\0");
-                    Self::push_rta(&mut eth, 4, &1500u32.to_ne_bytes());
-                    Self::push_rta(&mut eth, 16, &[6u8]);
-                    Self::push_rta(&mut eth, 1, &m);
-                    Self::push_rta(&mut eth, 2, &[0xffu8; 6]); // IFLA_BROADCAST
-                    Self::enqueue_msg(&mut resp, 16, NLM_F_MULTI, nl_seq, pid, &eth);
+                if !is_dump {
+                    let req_idx = if req.len() >= 24 {
+                        i32::from_ne_bytes([req[20], req[21], req[22], req[23]])
+                    } else {
+                        0
+                    };
+                    if req_idx == 1 {
+                        let lo = build_lo();
+                        Self::enqueue_msg(&mut resp, 16, 0, nl_seq, pid, &lo);
+                    } else if req_idx == 2 {
+                        if let Some(m) = mac {
+                            let eth = build_eth(m);
+                            Self::enqueue_msg(&mut resp, 16, 0, nl_seq, pid, &eth);
+                        } else {
+                            let mut err = Vec::with_capacity(20);
+                            err.extend_from_slice(&(-19i32).to_ne_bytes()); // -ENODEV
+                            err.extend_from_slice(&req[..16]);
+                            Self::enqueue_msg(&mut resp, NLMSG_ERROR, 0, nl_seq, pid, &err);
+                        }
+                    } else {
+                        let mut err = Vec::with_capacity(20);
+                        err.extend_from_slice(&(-19i32).to_ne_bytes()); // -ENODEV
+                        err.extend_from_slice(&req[..16]);
+                        Self::enqueue_msg(&mut resp, NLMSG_ERROR, 0, nl_seq, pid, &err);
+                    }
+                } else {
+                    let lo = build_lo();
+                    Self::enqueue_msg(&mut resp, 16, NLM_F_MULTI, nl_seq, pid, &lo);
+                    if let Some(m) = mac {
+                        let eth = build_eth(m);
+                        Self::enqueue_msg(&mut resp, 16, NLM_F_MULTI, nl_seq, pid, &eth);
+                    }
+                    Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
                 }
-                Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
             }
             22 => { // RTM_GETADDR -> RTM_NEWADDR (20) for 127.0.0.1/8 and eth0 IPv4
                 let req_fam = req.get(16).copied().unwrap_or(0);
@@ -290,18 +326,31 @@ impl NetlinkRoute {
                 Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
             }
             26 => { // RTM_GETROUTE -> RTM_NEWROUTE (24) for default gateway
-                if let Some(g) = gw {
-                    let mut rt = Vec::with_capacity(48);
-                    rt.extend_from_slice(&[2u8, 0, 0, 0, 254, 16, 0, 1]); // AF_INET, /0, MAIN, DHCP, UNIVERSE, UNICAST
-                    rt.extend_from_slice(&0u32.to_ne_bytes());
-                    Self::push_rta(&mut rt, 5, &g); // RTA_GATEWAY
-                    Self::push_rta(&mut rt, 4, &2u32.to_ne_bytes()); // RTA_OIF = eth0
-                    Self::enqueue_msg(&mut resp, 24, NLM_F_MULTI, nl_seq, pid, &rt);
+                let req_fam = req.get(16).copied().unwrap_or(0);
+                if req_fam == 0 || req_fam == 2 {
+                    if let Some(g) = gw {
+                        let mut rt = Vec::with_capacity(56);
+                        rt.extend_from_slice(&[2u8, 0, 0, 0, 254, 16, 0, 1]); // AF_INET, /0, MAIN, DHCP, UNIVERSE, UNICAST
+                        rt.extend_from_slice(&0u32.to_ne_bytes());
+                        Self::push_rta(&mut rt, 15, &254u32.to_ne_bytes()); // RTA_TABLE = MAIN
+                        Self::push_rta(&mut rt, 5, &g); // RTA_GATEWAY
+                        Self::push_rta(&mut rt, 4, &2u32.to_ne_bytes()); // RTA_OIF = eth0
+                        Self::enqueue_msg(&mut resp, 24, if is_dump { NLM_F_MULTI } else { 0 }, nl_seq, pid, &rt);
+                    }
                 }
-                Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
+                if is_dump {
+                    Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
+                } else if resp.is_empty() {
+                    let mut err = Vec::with_capacity(20);
+                    err.extend_from_slice(&(-101i32).to_ne_bytes()); // -ENETUNREACH
+                    err.extend_from_slice(&req[..16]);
+                    Self::enqueue_msg(&mut resp, NLMSG_ERROR, 0, nl_seq, pid, &err);
+                }
             }
             _ => {
-                if nl_flags & NLM_F_ACK != 0 {
+                if is_dump {
+                    Self::enqueue_msg(&mut resp, NLMSG_DONE, NLM_F_MULTI, nl_seq, pid, &0i32.to_ne_bytes());
+                } else if nl_flags & NLM_F_ACK != 0 {
                     let mut err = Vec::with_capacity(20);
                     err.extend_from_slice(&0i32.to_ne_bytes());
                     err.extend_from_slice(&req[..16]);
@@ -316,10 +365,14 @@ impl NetlinkRoute {
             self.wq.wake_all();
         }
     }
-    fn pop_packet(&self, nonblock: bool) -> KResult<Vec<u8>> {
+    fn pop_packet(&self, nonblock: bool, peek: bool) -> KResult<Vec<u8>> {
         wait_until(&[&self.wq], None, || {
             let mut st = self.st.lock();
-            if let Some(pkt) = st.rx.pop_front() { return Some(Ok(pkt)) }
+            if peek {
+                if let Some(pkt) = st.rx.front() { return Some(Ok(pkt.clone())) }
+            } else if let Some(pkt) = st.rx.pop_front() {
+                return Some(Ok(pkt));
+            }
             if nonblock { Some(Err(EAGAIN)) } else { None }
         })?
     }
@@ -335,7 +388,7 @@ impl Inode for NetlinkRoute {
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn read_at(&self, _off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> {
         let nb = file.map(|f| f.nonblock()).unwrap_or(false);
-        let pkt = self.pop_packet(nb)?;
+        let pkt = self.pop_packet(nb, false)?;
         let n = pkt.len().min(buf.len());
         buf.put(0, &pkt[..n])?;
         Ok(n)
@@ -365,7 +418,22 @@ pub fn dispatch_route(nr: u64, a: [u64; 6], f: &File, s: &NetlinkRoute) -> KResu
             }
             Ok(0)
         }
-        42 | 48 | 54 => Ok(0), // connect, shutdown, setsockopt
+        42 | 48 => Ok(0), // connect, shutdown
+        54 => { // setsockopt
+            let level = a[1] as i32;
+            let opt = a[2] as i32;
+            let val = a[3];
+            let len = a[4] as u32;
+            if level == SOL_NETLINK && len >= 4 {
+                let g: u32 = uaccess::read(val)?;
+                if opt == NETLINK_ADD_MEMBERSHIP && (1..=32).contains(&g) {
+                    s.st.lock().groups |= 1u32 << (g - 1);
+                } else if opt == NETLINK_DROP_MEMBERSHIP && (1..=32).contains(&g) {
+                    s.st.lock().groups &= !(1u32 << (g - 1));
+                }
+            }
+            Ok(0)
+        }
         51 | 52 => { // getsockname, getpeername
             let mut sa = [0u8; 12];
             sa[..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
@@ -380,7 +448,24 @@ pub fn dispatch_route(nr: u64, a: [u64; 6], f: &File, s: &NetlinkRoute) -> KResu
             uaccess::write(a[2], &12u32)?;
             Ok(0)
         }
-        55 => { uaccess::write(a[3], &212_992i32)?; uaccess::write(a[4], &4u32)?; Ok(0) } // getsockopt
+        55 => { // getsockopt
+            let level = a[1] as i32;
+            let opt = a[2] as i32;
+            let v: i32 = if level == SOL_SOCKET {
+                match opt {
+                    SO_TYPE => 2,
+                    SO_ERROR => 0,
+                    SO_DOMAIN => AF_NETLINK as i32,
+                    SO_PROTOCOL => 0,
+                    _ => 212_992,
+                }
+            } else {
+                0
+            };
+            uaccess::write(a[3], &v)?;
+            uaccess::write(a[4], &4u32)?;
+            Ok(0)
+        }
         44 => { // sendto
             let len = (a[2] as usize).min(65536);
             let mut req = alloc::vec![0u8; len];
@@ -405,7 +490,7 @@ pub fn dispatch_route(nr: u64, a: [u64; 6], f: &File, s: &NetlinkRoute) -> KResu
         }
         45 => { // recvfrom
             let flags = a[3] as u32;
-            let pkt = s.pop_packet(nb(flags))?;
+            let pkt = s.pop_packet(nb(flags), flags & MSG_PEEK != 0)?;
             let n = pkt.len().min(a[2] as usize);
             if n > 0 { uaccess::copy_to_user(a[1], &pkt[..n])?; }
             if a[4] != 0 && a[5] != 0 {
@@ -421,7 +506,7 @@ pub fn dispatch_route(nr: u64, a: [u64; 6], f: &File, s: &NetlinkRoute) -> KResu
             let flags = a[2] as u32;
             let h: [u64; 7] = uaccess::read(a[1])?;
             let mut iov = Iov::read(h[2], h[3] as usize)?;
-            let pkt = s.pop_packet(nb(flags))?;
+            let pkt = s.pop_packet(nb(flags), flags & MSG_PEEK != 0)?;
             let n = pkt.len().min(iov.len());
             if n > 0 { iov.put(0, &pkt[..n])?; }
             if h[0] != 0 {

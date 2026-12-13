@@ -126,6 +126,7 @@ impl NetNsState {
                 deadline: u64::MAX,
                 tcp_pool: Vec::new(),
                 lis_pool: Vec::new(),
+                mcast_refs: BTreeMap::new(),
             }
         })
     }
@@ -328,6 +329,7 @@ struct Net {
     /// one instead of allocating and zeroing 512 KiB.
     tcp_pool: Vec<tcp::Socket<'static>>,
     lis_pool: Vec<tcp::Socket<'static>>,
+    mcast_refs: BTreeMap<IpAddress, usize>,
 }
 static NET: crate::sync::lock_order::OrderedSpinLock<crate::sync::lock_order::NetLevel, Option<Net>> =
     crate::sync::lock_order::OrderedSpinLock::new(None);
@@ -707,7 +709,7 @@ pub fn init(cmdline: &str) {
     net_dir.insert(b"dev", Arc::new(NetDevFile { ino: crate::fs::alloc_ino() }));
     crate::fs::proc::register_root_entry("net", net_dir);
 
-    let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, netconsole: None, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
+    let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, netconsole: None, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new(), mcast_refs: BTreeMap::new() };
     if net.dev.0.is_some() {
         // Reserve an ephemeral source port through the usual allocator.
         if cmdline.split_ascii_whitespace().any(|arg| arg.starts_with("netconsole=")) {
@@ -843,6 +845,7 @@ struct St {
     rcvtimeo: u64,
     sndtimeo: u64,
     udp_gso: u16,
+    mcast: Vec<IpAddress>,
     opts: BTreeMap<(i32, i32), Vec<u8>>,
 }
 
@@ -1076,8 +1079,17 @@ impl Drop for Sock {
                 le.rx.wr_wq.wake_all();
             }
         }
-        if st.h.is_none() && st.listen.is_empty() { return }
+        if st.h.is_none() && st.listen.is_empty() && st.mcast.is_empty() { return }
         let mut cleanup = |n: &mut Net| {
+            for addr in st.mcast.drain(..) {
+                if let Some(cnt) = n.mcast_refs.get_mut(&addr) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        n.mcast_refs.remove(&addr);
+                        let _ = n.iface.leave_multicast_group(addr);
+                    }
+                }
+            }
             for h in st.listen.drain(..) { retire(n, h); }
             if let Some(h) = st.h.take() {
                 if self.ty == SOCK_STREAM {
@@ -1384,10 +1396,20 @@ impl Sock {
             Peer::Unspec if !self.v6 => (Ipv4Address::UNSPECIFIED, 0),
             _ => return Err(EADDRNOTAVAIL),
         };
-        let ok = self.with_net(|n| addr.is_unspecified() || addr.is_loopback() || n.iface.has_ip_addr(IpAddress::Ipv4(addr)))?;
+        let ok = self.with_net(|n| {
+            addr.is_unspecified()
+                || addr.is_loopback()
+                || (self.ty == SOCK_DGRAM && (addr.is_multicast() || addr.is_broadcast()))
+                || n.iface.has_ip_addr(IpAddress::Ipv4(addr))
+        })?;
         if !ok { return Err(EADDRNOTAVAIL) }
         if port == 0 { port = self.with_net(ephemeral)?; }
-        st.local = Some(IpListenEndpoint { addr: if addr.is_unspecified() { None } else { Some(IpAddress::Ipv4(addr)) }, port });
+        let bind_addr = if addr.is_unspecified() || (self.ty == SOCK_DGRAM && (addr.is_multicast() || addr.is_broadcast())) {
+            None
+        } else {
+            Some(IpAddress::Ipv4(addr))
+        };
+        st.local = Some(IpListenEndpoint { addr: bind_addr, port });
         if self.ty == SOCK_DGRAM { drop(st); let mut st = self.st.lock(); self.udp_bind(&mut st)?; }
         Ok(())
     }
@@ -2161,6 +2183,70 @@ impl Sock {
                 let v = int()?;
                 if !(0..=65507).contains(&v) { return Err(EINVAL) }
                 st.udp_gso = v as u16;
+            }
+            (0, 35) | (0, 36) => {                                                           // IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP
+                if val.len() < 8 { return Err(EINVAL) }
+                let maddr = Ipv4Address::new(val[0], val[1], val[2], val[3]);
+                if !maddr.is_multicast() { return Err(EINVAL) }
+                let ip = IpAddress::Ipv4(maddr);
+                if opt == 35 {
+                    if !st.mcast.contains(&ip) {
+                        self.with_net(|n| {
+                            let c = n.mcast_refs.entry(ip).or_insert(0);
+                            if *c == 0 {
+                                let _ = n.iface.join_multicast_group(ip);
+                            }
+                            *c += 1;
+                        })?;
+                        st.mcast.push(ip);
+                        self.flush_net();
+                    }
+                } else if let Some(pos) = st.mcast.iter().position(|x| *x == ip) {
+                    st.mcast.remove(pos);
+                    self.with_net(|n| {
+                        if let Some(c) = n.mcast_refs.get_mut(&ip) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                n.mcast_refs.remove(&ip);
+                                let _ = n.iface.leave_multicast_group(ip);
+                            }
+                        }
+                    })?;
+                    self.flush_net();
+                }
+            }
+            (41, 20) | (41, 21) => {                                                         // IPV6_ADD_MEMBERSHIP / IPV6_DROP_MEMBERSHIP
+                if val.len() < 16 { return Err(EINVAL) }
+                let mut oct = [0u8; 16];
+                oct.copy_from_slice(&val[0..16]);
+                let maddr = smoltcp::wire::Ipv6Address::from(oct);
+                if !maddr.is_multicast() { return Err(EINVAL) }
+                let ip = IpAddress::Ipv6(maddr);
+                if opt == 20 {
+                    if !st.mcast.contains(&ip) {
+                        self.with_net(|n| {
+                            let c = n.mcast_refs.entry(ip).or_insert(0);
+                            if *c == 0 {
+                                let _ = n.iface.join_multicast_group(ip);
+                            }
+                            *c += 1;
+                        })?;
+                        st.mcast.push(ip);
+                        self.flush_net();
+                    }
+                } else if let Some(pos) = st.mcast.iter().position(|x| *x == ip) {
+                    st.mcast.remove(pos);
+                    self.with_net(|n| {
+                        if let Some(c) = n.mcast_refs.get_mut(&ip) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                n.mcast_refs.remove(&ip);
+                                let _ = n.iface.leave_multicast_group(ip);
+                            }
+                        }
+                    })?;
+                    self.flush_net();
+                }
             }
             (1, _) | (0, _) | (6, _) | (41, _) => { int().or(Ok::<i32, Errno>(0))?; }        // accepted, remembered below
             _ => return Err(ENOPROTOOPT),
