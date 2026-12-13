@@ -10,7 +10,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 USERLAND_URL="${FERRITE_USERLAND_URL:-https://github.com/lxe/ferrite-userland.git}"
-USERLAND_REF="${FERRITE_USERLAND_REF:-4d5f6be42619d2880a317ffb148903a33dfbfbdf}"
+USERLAND_REF="${FERRITE_USERLAND_REF:-668288f9029b86bf1ade765eda30e361226dbe64}"
 
 SIBLING="$(cd "$REPO_ROOT/.." && pwd)/ferrite-userland"
 if [[ -d "$SIBLING/.git" && -z "${FERRITE_USERLAND_FORCE_CLONE:-}" ]]; then
