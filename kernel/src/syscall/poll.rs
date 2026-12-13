@@ -596,6 +596,27 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
 // ---------------- eventfd ----------------
 
 pub struct EventFd { count: SpinLock<u64>, sem: bool, wq: WaitQueue, ino: u64 }
+/// Pin the eventfd context, independent of descriptor close/reuse. Kernel
+/// producers must never sleep waiting for counter space.
+pub(crate) struct EventFdSignal(Arc<dyn Inode>);
+
+impl EventFdSignal {
+    pub(crate) fn from_fd(fd: i32) -> KResult<Self> {
+        let f = file(fd)?;
+        if !f.inode.as_any().is::<EventFd>() { return Err(EINVAL) }
+        Ok(Self(f.inode.clone()))
+    }
+
+    pub(crate) fn signal(self) {
+        if let Some(ev) = self.0.as_any().downcast_ref::<EventFd>() {
+            let mut count = ev.count.lock();
+            *count = count.saturating_add(1);
+            drop(count);
+            ev.wq.wake_all();
+        }
+    }
+}
+
 impl Inode for EventFd {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
@@ -618,14 +639,14 @@ impl Inode for EventFd {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         wait_until(&[&self.wq], None, || {
             let mut c = self.count.lock();
-            if u64::MAX - 1 - *c >= v { *c += v; Some(Ok(())) } else if nb { Some(Err(EAGAIN)) } else { None }
+            if *c <= u64::MAX - 1 - v { *c += v; Some(Ok(())) } else if nb { Some(Err(EAGAIN)) } else { None }
         })??;
         self.wq.wake_all();
         Ok(8)
     }
     fn poll(&self, _f: &File) -> u32 {
         let c = *self.count.lock();
-        (if c > 0 { POLLIN | POLLRDNORM } else { 0 }) | (if c < u64::MAX - 1 { POLLOUT | POLLWRNORM } else { 0 })
+        (if c == u64::MAX { POLLERR } else { 0 }) | (if c > 0 { POLLIN | POLLRDNORM } else { 0 }) | (if c < u64::MAX - 1 { POLLOUT | POLLWRNORM } else { 0 })
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn as_any(&self) -> &dyn Any { self }

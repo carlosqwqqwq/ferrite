@@ -37,6 +37,8 @@ USERLAND=$(./scripts/fetch-userland.sh)
 make -C "$USERLAND" packages
 ```
 
+To boot Ferrite inside Ferrite, run `./scripts/ferrite-vm.sh`. It uses QEMU software emulation (TCG), a static BusyBox shell, and a diskless initramfs. It needs libdrm headers and static libc in addition to the build tools above. Type `exit` to leave the guest. Use `./scripts/ferrite-vm.sh --test` to run the DRM syncobj eventfd regression and exit automatically. Set `FERRITE` to test a prebuilt kernel. Both modes use simpledrm with emulated VGA and leave host disks and GPUs detached from the guest.
+
 See [docs/TESTING.md](docs/TESTING.md) for individual smoke runners, `soak-desktop.sh`, fuzzers, OVMF UEFI boot, self-hosting (`selfhost.sh`), and UDP netconsole setup.
 
 ## Repository layout
