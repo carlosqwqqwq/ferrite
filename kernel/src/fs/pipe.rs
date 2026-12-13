@@ -97,14 +97,25 @@ impl PipeState {
     }
 }
 
-pub struct Pipe { st: RawSpinLock<PipeState>, wq: WaitQueue, ino: u64, is_fifo: bool }
+pub struct Pipe { st: RawSpinLock<PipeState>, wq: WaitQueue, ino: u64, uid: u32, gid: u32, is_fifo: bool }
+
+fn current_ugid() -> (u32, u32) {
+    if crate::arch::gdt::current_ptr() != 0 {
+        let c = task::current().proc.creds();
+        (c.euid, c.egid)
+    } else {
+        (0, 0)
+    }
+}
 
 impl Pipe {
     pub fn new() -> Arc<Pipe> {
-        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: false })
+        let (uid, gid) = current_ugid();
+        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), uid, gid, is_fifo: false })
     }
     pub fn new_fifo() -> Arc<Pipe> {
-        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: true })
+        let (uid, gid) = current_ugid();
+        Arc::new(Pipe { st: RawSpinLock::new(PipeState::new()), wq: WaitQueue::new(), ino: alloc_ino(), uid, gid, is_fifo: true })
     }
     fn do_read(&self, buf: &mut IoBuf, nonblock: bool) -> KResult<usize> {
         let want = buf.len();
@@ -386,7 +397,7 @@ impl Pipe {
 }
 
 impl Inode for Pipe {
-    fn stat(&self) -> Stat { Stat { dev: 9, ino: self.ino, mode: S_IFIFO | 0o600, nlink: 1, blksize: 4096, ..Default::default() } }
+    fn stat(&self) -> Stat { Stat { dev: 9, ino: self.ino, mode: S_IFIFO | 0o600, nlink: 1, uid: self.uid, gid: self.gid, blksize: 4096, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn read_at(&self, _o: u64, buf: &mut IoBuf, f: Option<&File>) -> KResult<usize> { self.do_read(buf, f.map(|f| f.nonblock()).unwrap_or(false)) }
     fn write_at(&self, _o: u64, src: &IoSrc, f: Option<&File>) -> KResult<usize> { self.do_write(src, f.map(|f| f.nonblock()).unwrap_or(false)) }
