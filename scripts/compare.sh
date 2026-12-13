@@ -10,7 +10,7 @@
 # doesn't hide the rest of the results. Per-test diffs land in build/cmp/diff/.
 set -e
 cd "$(dirname "$0")/.."
-cargo build -q 2>&1 | grep -E '^error' && exit 1
+cargo build -q
 ./scripts/build-tests.sh
 mkdir -p build/cmp
 rm -rf build/cmp/diff; mkdir -p build/cmp/diff

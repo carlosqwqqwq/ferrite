@@ -119,18 +119,24 @@ impl Inode for SyncFile {
                 uaccess::copy_from_user(&mut b, arg)?;
                 let fd2 = ne_u32(&b, 32) as i32;
                 let f2 = SyncFile::from_fd(fd2)?;
-                let merged = DrmFence::new(self.fence.is_signaled() && f2.is_signaled());
-                if !merged.is_signaled() {
-                    let rem = Arc::new(AtomicU32::new((!self.fence.is_signaled()) as u32 + (!f2.is_signaled()) as u32));
-                    if !self.fence.is_signaled() {
+                let merged = if self.fence.is_signaled() && f2.is_signaled() {
+                    DrmFence::new(true)
+                } else {
+                    let merged = DrmFence::new(false);
+                    // Register on both unconditionally; `add_callback` invokes immediately if
+                    // already signaled, eliminating the TOCTOU window where a fence signals
+                    // between checking `is_signaled()` and registering its callback.
+                    let rem = Arc::new(AtomicU32::new(2));
+                    {
                         let m = merged.clone(); let r = rem.clone();
                         self.fence.add_callback(move || { if r.fetch_sub(1, Ordering::AcqRel) == 1 { m.signal(); } });
                     }
-                    if !f2.is_signaled() {
+                    {
                         let m = merged.clone(); let r = rem.clone();
                         f2.add_callback(move || { if r.fetch_sub(1, Ordering::AcqRel) == 1 { m.signal(); } });
                     }
-                }
+                    merged
+                };
                 let out_fd = SyncFile::create_fd(merged, true)?;
                 b[36..40].copy_from_slice(&out_fd.to_ne_bytes());
                 uaccess::copy_to_user(arg, &b)?;
@@ -193,28 +199,46 @@ impl SyncObj {
 
     pub fn add_point(self: &Arc<Self>, point: u64, fence: Arc<DrmFence>) {
         let already = fence.is_signaled();
-        let replaced = {
+        let (replaced, pruned) = {
             let mut s = self.st.lock();
             if point == 0 {
-                s.binary.replace(fence.clone())
-            } else {
-                if already && point > s.signaled_point {
+                (s.binary.replace(fence.clone()), BTreeMap::new())
+            } else if already {
+                if point > s.signaled_point {
                     s.signaled_point = point;
                 }
-                s.timeline.insert(point, fence.clone())
+                let cut = s.signaled_point.saturating_add(1);
+                let keep = s.timeline.split_off(&cut);
+                let old = core::mem::replace(&mut s.timeline, keep);
+                (None, old)
+            } else if point <= s.signaled_point {
+                (None, BTreeMap::new())
+            } else {
+                (s.timeline.insert(point, fence.clone()), BTreeMap::new())
             }
         };
         drop(replaced);
+        drop(pruned);
         if already {
             self.wq.wake_all();
         } else {
             let weak = Arc::downgrade(self);
             fence.add_callback(move || {
                 if let Some(so) = weak.upgrade() {
-                    if point != 0 {
+                    let pruned = if point != 0 {
                         let mut s = so.st.lock();
-                        if point > s.signaled_point { s.signaled_point = point; }
-                    }
+                        if point > s.signaled_point {
+                            s.signaled_point = point;
+                            let cut = s.signaled_point.saturating_add(1);
+                            let keep = s.timeline.split_off(&cut);
+                            core::mem::replace(&mut s.timeline, keep)
+                        } else {
+                            BTreeMap::new()
+                        }
+                    } else {
+                        BTreeMap::new()
+                    };
+                    drop(pruned);
                     so.wq.wake_all();
                 }
             });
@@ -223,10 +247,10 @@ impl SyncObj {
     }
 
     pub fn signal_point(&self, point: u64) {
-        // Collect fences to signal and replaced fences while holding `st`, then
+        // Collect fences to signal and pruned fences while holding `st`, then
         // drop `st` BEFORE signaling or dropping old fences.
         let mut to_signal: Vec<Arc<DrmFence>> = Vec::new();
-        let mut replaced: Option<Arc<DrmFence>> = None;
+        let mut pruned: BTreeMap<u64, Arc<DrmFence>> = BTreeMap::new();
         {
             let mut s = self.st.lock();
             if point == 0 {
@@ -237,18 +261,20 @@ impl SyncObj {
                 }
             } else {
                 if point > s.signaled_point { s.signaled_point = point; }
-                for (&pt, f) in s.timeline.iter() {
-                    if pt <= point && !f.is_signaled() {
+                let cut = s.signaled_point.saturating_add(1);
+                let keep = s.timeline.split_off(&cut);
+                pruned = core::mem::replace(&mut s.timeline, keep);
+                for f in pruned.values() {
+                    if !f.is_signaled() {
                         to_signal.push(f.clone());
                     }
                 }
-                replaced = s.timeline.insert(point, DrmFence::new(true));
             }
         }
-        drop(replaced);
         for f in to_signal {
             f.signal();
         }
+        drop(pruned);
         self.wq.wake_all();
     }
 
@@ -266,7 +292,9 @@ impl SyncObj {
         let s = self.st.lock();
         if point == 0 {
             if let Some(f) = &s.binary { return Some(f.clone()) }
-            return s.timeline.values().next_back().cloned();
+            if let Some(f) = s.timeline.values().next_back() { return Some(f.clone()) }
+            if s.signaled_point > 0 { return Some(DrmFence::new(true)) }
+            return None;
         }
         if s.signaled_point >= point {
             return Some(DrmFence::new(true));
@@ -296,7 +324,7 @@ impl SyncObj {
     pub fn is_point_available(&self, point: u64) -> bool {
         let s = self.st.lock();
         if point == 0 {
-            s.binary.is_some() || !s.timeline.is_empty()
+            s.binary.is_some() || !s.timeline.is_empty() || s.signaled_point > 0
         } else {
             s.signaled_point >= point || s.timeline.range(point..).next().is_some()
         }
@@ -306,7 +334,7 @@ impl SyncObj {
         let s = self.st.lock();
         if point == 0 {
             s.binary.as_ref().map(|f| f.is_signaled()).unwrap_or(false)
-                || s.timeline.values().next_back().map(|f| f.is_signaled()).unwrap_or(false)
+                || s.timeline.values().next_back().map(|f| f.is_signaled()).unwrap_or(s.signaled_point > 0)
         } else {
             s.signaled_point >= point
                 || s.timeline.range(point..).next().map(|(_, f)| f.is_signaled()).unwrap_or(false)

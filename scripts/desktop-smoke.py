@@ -169,7 +169,7 @@ def exercise_desktop(uid, autostart=False):
     prefix = "autostart-" if autostart else ("" if uid == 0 else "nonroot-")
     files = f"/tmp/foot-typed-{uid} /tmp/ff-typed-{uid} /tmp/uid-typed-{uid}"
     if autostart:
-        # /tmp is fresh at boot. No serial shell is running until Sway exits.
+        # /tmp is fresh at boot. No serial shell is running until labwc exits.
         if not wait(r"drm: mode set", 60):
             raise RuntimeError("automatic labwc startup never set a DRM mode")
     else:
@@ -259,7 +259,7 @@ finally:
 if fails:
     print("FAIL: " + "; ".join(fails))
 elif args.autostart:
-    print("PASS: ferrite.desktop launched UID-1000 Sway via udev DRM/USB input, then returned to the login shell")
+    print("PASS: ferrite.desktop launched UID-1000 labwc via udev DRM/USB input, then returned to the login shell")
 else:
-    print("PASS: Arch disk root (gcc, cargo, python, pacman, curl/git HTTPS) + non-root Sway via udev DRM and USB input")
+    print("PASS: Arch disk root (gcc, cargo, python, pacman, curl/git HTTPS) + non-root labwc via udev DRM and USB input")
 sys.exit(1 if fails else 0)

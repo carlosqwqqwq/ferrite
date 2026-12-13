@@ -8,7 +8,7 @@ RELEASE=${RELEASE:-}
 CPU=${CPU:-10}
 TIMEOUT=${TIMEOUT:-60}
 
-cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
+cargo build -q ${RELEASE:+--release}
 mkdir -p build/fuzz/tests
 musl-gcc -static -O2 -pthread -o build/fuzz/tests/fuzz tests/bench/fuzz.c
 

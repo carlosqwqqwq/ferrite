@@ -19,7 +19,7 @@ CPU=${CPU:-6}
 SMP=${SMP:-1}
 TIMEOUT=${TIMEOUT:-120}
 
-cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
+cargo build -q ${RELEASE:+--release}
 mkdir -p build/bench-fair/tests
 musl-gcc -static -O2 -o build/bench-fair/tests/bench tests/bench/bench.c
 musl-gcc -static -O2 -o build/bench-fair/tests/true tests/bench/true.c

@@ -39,7 +39,8 @@ fn calibrate() -> u64 {
         cpu::outb(0x42, count as u8);
         cpu::outb(0x42, (count >> 8) as u8);
         let t0 = rdtsc();
-        while cpu::inb(0x61) & 0x20 == 0 {}
+        let mut guard = 0u32;
+        while cpu::inb(0x61) & 0x20 == 0 && guard < 2_000_000 { guard += 1; cpu::pause(); }
         let t1 = rdtsc();
         cpu::outb(0x61, p61);
         (t1 - t0) / 10
@@ -52,7 +53,11 @@ fn cmos(reg: u8) -> u8 { unsafe { cpu::outb(0x70, reg); cpu::inb(0x71) } }
 fn cmos_write(reg: u8, val: u8) { unsafe { cpu::outb(0x70, reg); cpu::outb(0x71, val); } }
 
 fn read_rtc_raw() -> (u8, u8, u8, u8, u8, u8, u8) {
-    while cmos(0x0a) & 0x80 != 0 {}
+    // Bounded wait on RTC Update-In-Progress bit (~2 ms max on real hardware).
+    for _ in 0..100_000 {
+        if cmos(0x0a) & 0x80 == 0 { break }
+        cpu::pause();
+    }
     let s = cmos(0);
     let m = cmos(2);
     let h = cmos(4);
@@ -171,7 +176,7 @@ pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_a
 
 // ---- timers (global timer wheel on CPU 0, per-CPU preemption slices on every CPU) ----
 
-use crate::sync::lock_order::{LockBefore, LockToken, NetLevel, OrderedSpinLock, TimerLevel};
+use crate::sync::lock_order::{LockBefore, LockToken, OrderedSpinLock, TimerLevel};
 
 pub type TimerKey = (u64, u64);
 struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, net: u64 }
@@ -203,7 +208,11 @@ pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
 pub fn cancel_timer(k: TimerKey) -> bool {
     let mut tok = LockToken::unlocked();
     let (mut t, _tok) = TIMERS.lock(&mut tok);
-    t.map.remove(&k).is_some()
+    let removed = t.map.remove(&k).is_some();
+    if removed {
+        update_global_next(&t);
+    }
+    removed
 }
 
 /// The network stack's next timer (one persistent deadline, u64::MAX = none).
@@ -213,10 +222,6 @@ pub fn set_net_deadline_with<L: LockBefore<TimerLevel>>(tok: &mut LockToken<L>, 
     let (mut t, _tok) = TIMERS.lock(tok);
     t.net = ns;
     update_global_next(&t);
-}
-pub fn set_net_deadline(ns: u64) {
-    let mut net_tok = LockToken::<NetLevel>::at_level();
-    set_net_deadline_with(&mut net_tok, ns);
 }
 
 /// Preemption slice on the current CPU: request a tick at `ns` (u64::MAX = none).

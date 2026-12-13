@@ -502,7 +502,10 @@ pub fn wake() {
 /// Run pending network work (received frames, smoltcp timers).
 #[inline]
 pub fn softirq() {
-    if PENDING.load(Ordering::Acquire) { let _s = crate::prof::span(crate::prof::P::Softirq); poll(); }
+    if PENDING.load(Ordering::Acquire) || LINK_UP_PENDING.load(Ordering::Acquire) {
+        let _s = crate::prof::span(crate::prof::P::Softirq);
+        poll();
+    }
     flush_resolv_sync();
 }
 pub fn pending() -> bool {
@@ -901,9 +904,6 @@ impl Sock {
 
     fn new(v6: bool, ty: u32) -> Arc<Sock> {
         Self::new_in(v6, ty, Arc::new(WaitQueue::new()), crate::task::current().ns().net_ns.clone())
-    }
-    fn new_with_wq(v6: bool, ty: u32, wq: Arc<WaitQueue>) -> Arc<Sock> {
-        Self::new_in(v6, ty, wq, crate::task::current().ns().net_ns.clone())
     }
     fn new_in(v6: bool, ty: u32, wq: Arc<WaitQueue>, netns: Arc<crate::ns::NetNs>) -> Arc<Sock> {
         Arc::new_cyclic(|me| Sock {

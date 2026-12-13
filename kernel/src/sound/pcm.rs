@@ -1449,10 +1449,6 @@ pub struct PcmFile {
     rdev: u64,
 }
 impl PcmFile {
-    #[allow(dead_code)]
-    pub fn new(sub: Arc<Substream>, rdev: u64) -> Arc<dyn Inode> {
-        Arc::new(PcmFile { subs: alloc::vec![sub], active: SpinLock::new(None), ino: alloc_ino(), rdev })
-    }
     pub fn new_multi(subs: Vec<Arc<Substream>>, rdev: u64) -> Arc<dyn Inode> {
         Arc::new(PcmFile { subs, active: SpinLock::new(None), ino: alloc_ino(), rdev })
     }
@@ -1483,7 +1479,7 @@ impl Inode for PcmFile {
             match wait_until(&[&self.subs[0].open_wq], Some(dl), || {
                 if self.subs.iter().any(|s| !s.opened()) { Some(()) } else { None }
             }) {
-                Err(EINTR) => return Err(EINTR),
+                Err(e) if e == EINTR || e == ERESTARTSYS => return Err(e),
                 _ => {}
             }
         }

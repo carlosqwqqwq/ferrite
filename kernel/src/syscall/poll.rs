@@ -322,6 +322,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             if op == 1 {
                 if let (Some(wq), Some(ep_arc)) = (target.inode.wait_queue(), ep.arc()) {
                     wq.add_epoll(&ep_arc, fd);
+                    // Re-mark ready AFTER watcher registration so any event + concurrent
+                    // epoll_wait in the window between releasing `ep.inner` and `add_epoll`
+                    // cannot drop a readiness transition.
+                    ep.notify_ready(fd);
                 }
             }
         }
@@ -452,6 +456,7 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
     // Phase 3: under `ep.inner.lock()`, commit only still-live entries to `out`
     // and re-arm level-triggered / overflow items without duplicates.
     let mut n = 0usize;
+    let mut requeued = false;
     if npolled > 0 || !polled_heap.is_empty() || nreq > 0 || !requeue_heap.is_empty() {
         let mut st = ep.inner.lock();
         let mut commit = |(fd, f, events, data, r, new_seen): Polled| {
@@ -460,6 +465,7 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                     if !it.disabled && !it.in_ready {
                         it.in_ready = true;
                         st.ready.push_back(fd);
+                        requeued = true;
                     }
                 }
                 return;
@@ -481,6 +487,7 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
             } else if it.events & EPOLLET == 0 && !it.in_ready {
                 it.in_ready = true;
                 st.ready.push_back(fd);
+                requeued = true;
             }
         };
         for slot in &mut polled_stack[..npolled] {
@@ -492,6 +499,7 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                 if !it.disabled && !it.in_ready {
                     it.in_ready = true;
                     st.ready.push_back(fd);
+                    requeued = true;
                 }
             }
         }
@@ -500,9 +508,14 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                 if !it.disabled && !it.in_ready {
                     it.in_ready = true;
                     st.ready.push_back(fd);
+                    requeued = true;
                 }
             }
         }
+    }
+    // Wake sibling `epoll_wait` threads if level-triggered or overflow items were re-queued.
+    if requeued {
+        ep.wq.wake_all();
     }
     n
 }
@@ -537,31 +550,47 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
     }
     let ef = epoll_of(epfd)?;
     let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
-    let collect_vec = || -> Vec<(u32, u64)> {
-        let mut buf = alloc::vec![(0u32, 0u64); maxu];
-        let n = epoll_collect_into(ep, maxu, &mut buf);
-        buf.truncate(n);
-        buf
-    };
-    let ready = with_sigmask(mask, || {
-        let ready = collect_vec();
-        if !ready.is_empty() { return Ok(ready) }
+    // Reuse a single stack buffer (maxu <= 64) or single heap Vec across all wake checks
+    // instead of allocating up to 64 KiB on every `wait_until` retry.
+    let mut stack_buf = [(0u32, 0u64); 64];
+    let mut heap_buf: Vec<(u32, u64)> = if maxu > 64 { alloc::vec![(0u32, 0u64); maxu] } else { Vec::new() };
+    let n = with_sigmask(mask, || -> KResult<usize> {
+        let out: &mut [(u32, u64)] = if maxu <= 64 { &mut stack_buf[..maxu] } else { &mut heap_buf[..maxu] };
+        let got = epoll_collect_into(ep, maxu, out);
+        if got > 0 { return Ok(got) }
         if current().signal_pending() { return Err(EINTR) }
-        if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(ready) }
-        match wait_until(&[&ep.wq], deadline, || { let v = collect_vec(); if v.is_empty() { None } else { Some(v) } }) {
-            Ok(v) => Ok(v), Err(ETIMEDOUT) => Ok(Vec::new()), Err(_) => Err(EINTR),
+        if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(0) }
+        match wait_until(&[&ep.wq], deadline, || {
+            let g = epoll_collect_into(ep, maxu, out);
+            if g == 0 { None } else { Some(g) }
+        }) {
+            Ok(g) => Ok(g),
+            Err(ETIMEDOUT) => Ok(0),
+            Err(_) => Err(EINTR),
         }
     })?;
-    if !ready.is_empty() {
-        let mut raw = alloc::vec![0u8; ready.len() * 12];
-        for (i, &(r, d)) in ready.iter().enumerate() {
-            let off = i * 12;
-            raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
-            raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+    if n > 0 {
+        let slice: &[(u32, u64)] = if maxu <= 64 { &stack_buf[..n] } else { &heap_buf[..n] };
+        if n <= 64 {
+            let mut raw_storage = [0u8; 64 * 12];
+            let raw = &mut raw_storage[..n * 12];
+            for (i, &(r, d)) in slice.iter().enumerate() {
+                let off = i * 12;
+                raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
+                raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+            }
+            uaccess::copy_to_user(evs, raw)?;
+        } else {
+            let mut raw = alloc::vec![0u8; n * 12];
+            for (i, &(r, d)) in slice.iter().enumerate() {
+                let off = i * 12;
+                raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
+                raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+            }
+            uaccess::copy_to_user(evs, &raw)?;
         }
-        uaccess::copy_to_user(evs, &raw)?;
     }
-    Ok(ready.len() as i64)
+    Ok(n as i64)
 }
 
 // ---------------- eventfd ----------------

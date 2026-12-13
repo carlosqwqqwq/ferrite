@@ -2,7 +2,7 @@
 # Microbenchmarks on ferrite vs mainline Linux, same VM shape, vCPU pinned to one P-core thread.
 set -e
 cd "$(dirname "$0")/.."
-cargo build -q ${RELEASE:+--release} 2>&1 | grep -E '^error' && exit 1
+cargo build -q ${RELEASE:+--release}
 mkdir -p build/bench/tests
 musl-gcc -static -O2 -o build/bench/tests/bench tests/bench/bench.c
 musl-gcc -static -O2 -o build/bench/tests/true tests/bench/true.c
