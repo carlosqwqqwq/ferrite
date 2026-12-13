@@ -389,11 +389,18 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
             let Some(fd) = st.ready.pop_front() else { break };
             let Some(it) = st.items.get_mut(&fd) else { continue };
             it.in_ready = false;
+            // Check liveness and `disabled` BEFORE `upgrade()` so we never drop
+            // an `Arc<File>` while holding `ep.inner.lock()` (File::drop ->
+            // WaitQueue::wake_all -> Epoll::notify_ready would self-deadlock!).
+            if it.file.strong_count() == 0 {
+                st.items.remove(&fd);
+                continue;
+            }
+            if it.disabled { continue }
             let Some(f) = it.file.upgrade() else {
                 st.items.remove(&fd);
                 continue;
             };
-            if it.disabled { continue }
             let item = (fd, f, it.events, it.data, it.seen);
             if ncand < cand_stack.len() {
                 cand_stack[ncand] = Some(item);
@@ -455,11 +462,18 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
 
     // Phase 3: under `ep.inner.lock()`, commit only still-live entries to `out`
     // and re-arm level-triggered / overflow items without duplicates.
+    // CRITICAL: borrow `&Polled` (never take ownership of `f: Arc<File>` or
+    // call `it.file.upgrade()` into a temporary) while `ep.inner.lock()` is
+    // held! If another CPU concurrently closed the last fd for `f`, dropping
+    // the final `Arc<File>` under `ep.inner` invokes `File::drop -> wake_all
+    // -> notify_watchers_slow -> ep.notify_ready -> ep.inner.lock()` and
+    // self-deadlocks with IRQs disabled. `polled_stack` and `polled_heap`
+    // outlive `st` and drop all `Arc<File>` refs only after releasing the lock.
     let mut n = 0usize;
     let mut requeued = false;
     if npolled > 0 || !polled_heap.is_empty() || nreq > 0 || !requeue_heap.is_empty() {
         let mut st = ep.inner.lock();
-        let mut commit = |(fd, f, events, data, r, new_seen): Polled| {
+        let mut commit = |&(fd, ref f, events, data, r, new_seen): &Polled| {
             if n >= limit {
                 if let Some(it) = st.items.get_mut(&fd) {
                     if !it.disabled && !it.in_ready {
@@ -471,12 +485,13 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                 return;
             }
             let Some(it) = st.items.get_mut(&fd) else { return };
-            if it.disabled || it.data != data { return }
-            let Some(cur_f) = it.file.upgrade() else {
+            if it.file.strong_count() == 0 {
                 st.items.remove(&fd);
                 return;
-            };
-            if !Arc::ptr_eq(&cur_f, &f) { return }
+            }
+            if it.disabled || it.data != data { return }
+            // Sound & ABA-free: `f: &Arc<File>` keeps the allocation alive for all of Phase 3.
+            if !core::ptr::eq(it.file.as_ptr(), Arc::as_ptr(f)) { return }
             if events & EPOLLET != 0 {
                 it.seen = new_seen;
             }
@@ -490,10 +505,8 @@ fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
                 requeued = true;
             }
         };
-        for slot in &mut polled_stack[..npolled] {
-            if let Some(p) = slot.take() { commit(p); }
-        }
-        for p in polled_heap { commit(p); }
+        for p in polled_stack[..npolled].iter().flatten() { commit(p); }
+        for p in &polled_heap { commit(p); }
         for &fd in &requeue_stack[..nreq] {
             if let Some(it) = st.items.get_mut(&fd) {
                 if !it.disabled && !it.in_ready {

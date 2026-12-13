@@ -429,6 +429,56 @@ impl Inode for NetDevFile {
     fn fs_magic(&self) -> u64 { 0x9fa0 }
 }
 
+/// Linux-standard `/proc/net/route` table exposing the default gateway and
+/// connected IPv4 subnet route on `eth0` (read by `tailscale`, `netstat`, etc.).
+struct NetRouteFile { ino: u64 }
+impl NetRouteFile {
+    fn snapshot() -> Vec<u8> {
+        let mut s = alloc::string::String::from(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+        );
+        let netns = crate::task::current().ns().net_ns.clone();
+        if netns.is_init {
+            let (_mac, ipv4, gw) = interface_snapshot();
+            if let Some(g) = gw {
+                let gw_hex = u32::from_ne_bytes(g);
+                s.push_str(&alloc::format!(
+                    "eth0\t00000000\t{:08X}\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+                    gw_hex
+                ));
+            }
+            if let Some((ip, pfx)) = ipv4 {
+                let mask_be = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx.min(32)) };
+                let mask_b = mask_be.to_be_bytes();
+                let net_b = [ip[0] & mask_b[0], ip[1] & mask_b[1], ip[2] & mask_b[2], ip[3] & mask_b[3]];
+                s.push_str(&alloc::format!(
+                    "eth0\t{:08X}\t00000000\t0001\t0\t0\t0\t{:08X}\t0\t0\t0\n",
+                    u32::from_ne_bytes(net_b),
+                    u32::from_ne_bytes(mask_b)
+                ));
+            }
+        }
+        s.into_bytes()
+    }
+}
+impl Inode for NetRouteFile {
+    fn stat(&self) -> Stat {
+        Stat {
+            dev: 3, ino: self.ino, mode: crate::fs::S_IFREG | 0o444, nlink: 1,
+            size: 0, blksize: 1024, ..Default::default()
+        }
+    }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let data = Self::snapshot();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { 0x9fa0 }
+}
+
 /// Sync learned DNS servers into `/etc/resolv.conf` (runs in process context,
 /// never under `NET.lock()`). Skips silently if `/etc/resolv.conf` is a symlink
 /// (e.g. pointing to `/proc/net/pnp`) or `/etc` is read-only.
@@ -516,21 +566,26 @@ pub fn pending() -> bool {
         || (RESOLV_DIRTY.load(Ordering::Relaxed) && crate::task::kthread::ready())
 }
 
+type RouteEvent = (Option<[u8; 6]>, Option<([u8; 4], u8)>, Option<[u8; 4]>);
+
 fn poll() {
     let _s = crate::prof::span(crate::prof::P::Poll);
     PENDING.store(false, Ordering::Release);
-    {
+    let route_ev = {
         let mut tok = crate::sync::lock_order::LockToken::unlocked();
         let (mut g, mut net_tok) = NET.lock(&mut tok);
         let Some(n) = g.as_mut() else { return };
-        poll_locked(n, &mut net_tok);
+        poll_locked(n, &mut net_tok)
+    };
+    if let Some((mac, ipv4, gw)) = route_ev {
+        super::netlink::emit_route_change(mac, ipv4, gw);
     }
     flush_resolv_sync();
 }
 
 /// Sockets whose state changes are woken by smoltcp itself, through the
 /// wait-queue wakers registered in `Sock::register`.
-fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<crate::sync::lock_order::NetLevel>) {
+fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<crate::sync::lock_order::NetLevel>) -> Option<RouteEvent> {
     let t = now();
     let reset_dhcp_if_link_up = |n: &mut Net| -> bool {
         if !LINK_UP_PENDING.swap(false, Ordering::AcqRel) { return false }
@@ -556,6 +611,7 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
     }
     if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
     // Process DHCPv4 lease events (when booted with `ip=dhcp`)
+    let mut route_ev: Option<RouteEvent> = None;
     if let Some(dh) = n.dhcp {
         if let Some(ev) = n.set.get_mut::<dhcpv4::Socket>(dh).poll() {
             let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
@@ -584,6 +640,11 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
                         p.seq += 1;
                     }
                     RESOLV_DIRTY.store(true, Ordering::Release);
+                    route_ev = Some((
+                        n.dev.0.map(|d| d.mac()),
+                        Some((cfg.address.address().octets(), cfg.address.prefix_len())),
+                        cfg.router.map(|g| g.octets()),
+                    ));
                 }
                 dhcpv4::Event::Deconfigured => {
                     let was_configured = n.dhcp_configured;
@@ -598,6 +659,7 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
                         p.seq += 1;
                         drop(p);
                         crate::println!("inet: dhcp lease lost");
+                        route_ev = Some((n.dev.0.map(|d| d.mac()), None, None));
                     }
                 }
             }
@@ -622,6 +684,7 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
     };
     let d = if send_logs { d.min(crate::time::now() + netconsole::INTERVAL_NS) } else { d };
     if d != n.deadline { n.deadline = d; crate::time::set_net_deadline_with(net_tok, d); }
+    route_ev
 }
 
 fn netconsole_ready(n: &Net) -> bool {
@@ -703,10 +766,11 @@ pub fn init(cmdline: &str) {
     } else {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
     }
-    // Expose `/proc/net/pnp` (Linux ipconfig.c standard) and `/proc/net/dev`
+    // Expose `/proc/net/pnp` (Linux ipconfig.c standard), `/proc/net/dev`, and `/proc/net/route`
     let net_dir = crate::fs::tmpfs::TmpDir::new_root_mode(0o555);
     net_dir.insert(b"pnp", Arc::new(PnpFile { ino: crate::fs::alloc_ino() }));
     net_dir.insert(b"dev", Arc::new(NetDevFile { ino: crate::fs::alloc_ino() }));
+    net_dir.insert(b"route", Arc::new(NetRouteFile { ino: crate::fs::alloc_ino() }));
     crate::fs::proc::register_root_entry("net", net_dir);
 
     let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, netconsole: None, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new(), mcast_refs: BTreeMap::new() };

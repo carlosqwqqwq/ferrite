@@ -284,6 +284,63 @@ static void test_unix_backlog(void) {
     printf("  PASS: AF_UNIX backlog (%d/8 clients woke and completed)\n", atomic_load(&u_connected));
 }
 
+// ---------- Test 5: Concurrent epoll_wait + close() of watched pipes (Phase 3 Arc<File> drop race) ----------
+static int ec_epfd;
+static atomic_int ec_stop = 0;
+static atomic_int ec_iters = 0;
+
+static void *ec_poller(void *arg) {
+    (void)arg;
+    struct epoll_event evs[16];
+    while (!atomic_load(&ec_stop)) {
+        int n = epoll_wait(ec_epfd, evs, 16, 1);
+        if (n > 0) {
+            atomic_fetch_add(&ec_iters, n);
+            atomic_fetch_add(&g_progress, 1);
+        }
+    }
+    return NULL;
+}
+
+static void *ec_churner(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 400; i++) {
+        int p[2];
+        if (pipe2(p, O_NONBLOCK | O_CLOEXEC) != 0) continue;
+        struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT, .data.fd = p[0] };
+        (void)epoll_ctl(ec_epfd, EPOLL_CTL_ADD, p[0], &ev);
+        ev.data.fd = p[1];
+        (void)epoll_ctl(ec_epfd, EPOLL_CTL_ADD, p[1], &ev);
+        char b = 'x';
+        (void)write(p[1], &b, 1);
+        // Close BOTH ends WITHOUT EPOLL_CTL_DEL while pollers are mid-Phase-2/3:
+        // forces the poller's `polled_stack` to hold the final `Arc<File>` so
+        // `File::drop -> Pipe::on_close -> WaitQueue::wake_all -> Epoll::notify_ready`
+        // fires on the poller CPU (previously instant self-deadlock on `ep.inner`!).
+        close(p[1]);
+        close(p[0]);
+        atomic_fetch_add(&g_progress, 1);
+    }
+    return NULL;
+}
+
+static void test_epoll_close_race(void) {
+    printf("[5/5] epoll_wait + concurrent close() self-deadlock torture...\n");
+    ec_epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (ec_epfd < 0) { perror("epoll_create1"); _exit(15); }
+    atomic_store(&ec_stop, 0);
+    atomic_store(&ec_iters, 0);
+
+    pthread_t pollers[4], churners[2];
+    for (int i = 0; i < 4; i++) pthread_create(&pollers[i], NULL, ec_poller, NULL);
+    for (int i = 0; i < 2; i++) pthread_create(&churners[i], NULL, ec_churner, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(churners[i], NULL);
+    atomic_store(&ec_stop, 1);
+    for (int i = 0; i < 4; i++) pthread_join(pollers[i], NULL);
+    close(ec_epfd);
+    printf("  PASS: epoll+close race (%d events collected, 0 deadlocks)\n", atomic_load(&ec_iters));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pthread_t wd;
@@ -293,6 +350,7 @@ int main(void) {
     test_shared_epoll();
     test_pipe_nonblock_and_readers();
     test_unix_backlog();
+    test_epoll_close_race();
 
     atomic_store(&g_stop_watchdog, 1);
     pthread_join(wd, NULL);
