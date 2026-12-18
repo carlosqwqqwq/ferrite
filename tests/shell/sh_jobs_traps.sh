@@ -20,11 +20,11 @@ echo "-- concurrent writers into one pipe"
 
 echo "-- kill and signal statuses"
 sleep 5 & p=$!
-kill $p; wait $p; echo "killed sleep status $?"
+kill $p; wait $p 2>/dev/null; echo "killed sleep status $?"
 sleep 5 & p=$!
-kill -9 $p; wait $p; echo "kill -9 status $?"
+kill -9 $p; wait $p 2>/dev/null; echo "kill -9 status $?"
 sleep 5 & p=$!
-kill -USR1 $p; wait $p; echo "kill -USR1 status $?"
+kill -USR1 $p; wait $p 2>/dev/null; echo "kill -USR1 status $?"
 sh -c 'kill -TERM $$'; echo "self-TERM status $?"
 kill -0 $$ && echo "kill -0 self ok"
 kill -l 9; kill -l 15

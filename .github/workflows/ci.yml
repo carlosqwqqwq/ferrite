@@ -10,12 +10,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build & QEMU dependencies
         run: |
@@ -34,8 +38,13 @@ jobs:
         with:
           workspaces: . -> target
 
-      - name: Build release kernel
-        run: cargo build --release
+      - name: Build release kernel & check lockdep
+        run: |
+          cargo build --release
+          cargo check --features lockdep
+
+      - name: Run host parser & lock-order verification
+        run: ./scripts/verify-parsers.sh
 
       - name: Run Linux-differential test suite in QEMU
         env:
